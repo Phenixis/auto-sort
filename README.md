@@ -104,6 +104,8 @@ show:
 
 `The.Bear.S03E07.1080p.mkv` then goes to `/data/shows/The Bear (2022)/Season 03/`. A show with no folder yet gets one created by the LLM step, if you enable it.
 
+`then` can be nested to go deeper (e.g. `documents/2025/Invoices`), up to `max_then_depth` levels.
+
 Full reference: [docs/configuration.md](docs/configuration.md). Ready-made configs: [`examples/`](examples).
 
 ### Custom commands
