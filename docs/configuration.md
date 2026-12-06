@@ -9,6 +9,7 @@ All settings live in one YAML file (`config.yml`, or the path in `AUTOSORT_CONFI
   - [Methods](#methods)
   - [Seasons](#seasons)
   - [The LLM step](#the-llm-step)
+  - [Nesting levels](#nesting-levels)
 - [Environment variables](#environment-variables)
 - [Privacy and cost](#privacy-and-cost)
 - [Safety](#safety)
@@ -45,6 +46,7 @@ The steps stop at the first one that finds a folder, so most items never reach t
 | `model` | `jev-latest` | Jev model. Pin e.g. `jev-1.14.0` so behaviour doesn't shift on upgrades. |
 | `instructions` | generic | The question Jev answers in step 1. |
 | `categories` | required | See below. |
+| `max_then_depth` | `10` | Most `then` levels one category may nest (1 to 15). Checked when the config loads. |
 | `fallback` | `action: leave` | Same fields as a category (except `then`). Used for low-confidence items. |
 
 ## Categories
@@ -89,7 +91,8 @@ show:
 | `create_missing` | `false` | Allow creating a folder for a show that has none. Only the `llm` step can name it, so this needs `method: auto` or `llm`. |
 | `confidence_threshold` | `0.8` | The `jev` step must be at least this sure. |
 | `instructions` | "Which existing folder does this item belong in? For TV episodes, folders are named after the show." | The question given to the `jev` and `llm` steps. Change it for non-TV categories. |
-| `llm` | see below | Settings for the `llm` step. |
+| `llm` | see below | Settings for the `llm` step. A nested level inherits its parent's. |
+| `then` | none | A further level, applied inside the folder this one chose. See [Nesting levels](#nesting-levels). |
 
 If no step finds a folder, the item goes directly in `destination`, as it would without `then`. If a step errors (network, bad key), it logs a warning and the next step is tried.
 
@@ -155,6 +158,32 @@ The model sees the item name, extension, size (or the file list for folders) and
 
 If `LLM_API_KEY` is not set, the `llm` step is disabled with a warning and `auto` continues without it (so nothing gets created). With `method: llm` the program refuses to start.
 
+### Nesting levels
+
+A `then` can contain another `then`. Each level picks a subfolder of the folder the previous level chose, with its own method, instructions and thresholds:
+
+```yaml
+document:
+  destination: /data/documents
+  then:                                  # level 1: /data/documents/<year>
+    method: jev
+    instructions: "Which year folder?"
+    then:                                # level 2: /data/documents/<year>/<type>
+      method: jev
+      instructions: "Invoice, contract or tax document?"
+```
+
+`inv-march-2025.pdf` ends in `/data/documents/2025/Invoices/`.
+
+- **Order inside a level:** pick the folder, then apply `seasons` (if on), then run the nested `then` inside the result.
+- **A level that finds nothing stops the walk.** The item stays in the deepest folder reached; deeper levels are not tried.
+- **Inheritance:** a nested level inherits only its parent's `llm` settings (so the model is written once). `method`, `instructions`, `create_missing`, `seasons` and the thresholds are not inherited: each level states what it needs, and `create_missing` is never switched on implicitly.
+- **Limit:** `max_then_depth` (top level of the file, default 10, at most 15) caps the nesting. A deeper config is rejected at startup, and the error names the level (`document.then.then.method ...`).
+- **Cost:** each level is evaluated on its own: `local` is free, `jev` and `llm` are one call each. A two-level config with `method: jev` costs up to three Jev calls per item (category, level 1, level 2). Use `method: local` or `auto` where names are enough.
+- **New folders:** a folder created at one level starts empty, so deeper levels have nothing to match there and only an `llm` level with `create_missing: true` can continue the tree.
+
+See [`examples/07-nested-levels.yml`](../examples/07-nested-levels.yml).
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -192,7 +221,7 @@ and read the log: each decision is shown (`local: matched folder ...`, `llm answ
 
 | Log line | Meaning |
 |---|---|
-| `no subfolder found, using /data/shows` | No step matched. Add the folder yourself, or enable `create_missing`. |
+| `level 1: no subfolder found, stopping in /data/shows` | No step matched at that level. Add the folder yourself, or enable `create_missing`. The number is the nesting level. |
 | `jev folder choice: (none of these)` | Jev decided it's a different show. |
 | `llm answer: ... (confidence 0.40)` | Below `llm.confidence_threshold`; nothing was created. |
 | `llm named a folder that does not exist` | The model invented a folder; ignored. |

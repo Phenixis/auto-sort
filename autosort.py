@@ -28,6 +28,8 @@ NONE_OF_THESE = "(none of these)"
 
 THEN_METHODS = {"auto", "local", "jev", "llm"}
 SEASONS_MODES = {False, "existing", "create"}
+DEFAULT_MAX_THEN_DEPTH = 10
+HARD_MAX_THEN_DEPTH = 15
 DEFAULT_LLM_ENDPOINT = "https://api.openai.com/v1"   # any OpenAI-compatible base URL works
 DEFAULT_THEN_INSTRUCTIONS = (
     "Which existing folder does this item belong in? "
@@ -47,6 +49,10 @@ def load_config(path):
     cfg.setdefault("model", "jev-latest")
     cfg.setdefault("instructions", "What kind of media or document is this item?")
     cfg.setdefault("fallback", {"action": "leave"})
+    cfg.setdefault("max_then_depth", DEFAULT_MAX_THEN_DEPTH)
+    md = cfg["max_then_depth"]
+    if isinstance(md, bool) or not isinstance(md, int) or not 1 <= md <= HARD_MAX_THEN_DEPTH:
+        raise ValueError(f"config: max_then_depth must be an integer from 1 to {HARD_MAX_THEN_DEPTH}")
     cats = cfg.get("categories")
     if not cats:
         raise ValueError("config: 'categories' must define at least one category")
@@ -57,19 +63,25 @@ def load_config(path):
         if c["action"] not in ("delete", "leave") and not c.get("destination"):
             raise ValueError(f"config: {name} needs a 'destination' for action '{c['action']}'")
     for name, c in cats.items():
-        validate_then(name, c)
+        validate_then(name, c, md)
     return cfg
 
 
-def validate_then(name, c):
+def validate_then(name, c, max_depth=DEFAULT_MAX_THEN_DEPTH):
     t = c.get("then")
     if t is None:
         return
-    where = f"config: {name}.then"
+    if c["action"] in ("delete", "leave"):
+        raise ValueError(f"config: {name}.then needs an action that places the item (move, copy, hardlink, symlink)")
+    validate_level(f"config: {name}.then", t, 1, max_depth, {})
+
+
+def validate_level(where, t, depth, max_depth, parent_llm):
+    """Validate one `then` level and, recursively, the `then` nested inside it."""
     if not isinstance(t, dict):
         raise ValueError(f"{where} must be a mapping")
-    if c["action"] in ("delete", "leave"):
-        raise ValueError(f"{where} needs an action that places the item (move, copy, hardlink, symlink)")
+    if depth > max_depth:
+        raise ValueError(f"{where}: more than {max_depth} nested levels (raise max_then_depth, at most {HARD_MAX_THEN_DEPTH})")
     t.setdefault("method", "auto")
     if t["method"] not in THEN_METHODS:
         raise ValueError(f"{where}.method must be one of {sorted(THEN_METHODS)}")
@@ -88,7 +100,9 @@ def validate_then(name, c):
         t["season_format"].format(n=1)
     except (KeyError, IndexError, ValueError) as e:
         raise ValueError(f"{where}.season_format must use {{n}}, e.g. 'Season {{n:02d}}'") from e
-    llm = t.setdefault("llm", {})
+    if t.get("llm") is not None and not isinstance(t["llm"], dict):
+        raise ValueError(f"{where}.llm must be a mapping")
+    llm = t["llm"] = {**parent_llm, **(t.get("llm") or {})}   # a nested level inherits its parent's llm settings
     llm.setdefault("confidence_threshold", 0.7)
     chain = ["local", "jev", "llm"] if t["method"] == "auto" else [t["method"]]
     if "llm" in chain and not llm.get("model"):
@@ -99,21 +113,31 @@ def validate_then(name, c):
     if t["create_missing"] and "llm" not in chain:
         raise ValueError(f"{where}.create_missing needs method 'auto' or 'llm' (only the llm step can name a new folder)")
     t["_chain"] = chain
+    if t.get("then") is not None:
+        validate_level(where + ".then", t["then"], depth + 1, max_depth, llm)
+
+
+def iter_levels(t):
+    """The `then` levels of a category, outermost first."""
+    while t:
+        yield t
+        t = t.get("then")
 
 
 def prepare_llm(cfg):
-    """Drop the llm step of a category when its API key is missing (or fail if llm is the only step)."""
+    """Drop the llm step of a level when LLM_API_KEY is missing (or fail if llm is that level's only step)."""
+    if os.environ.get("LLM_API_KEY"):
+        return
     for name, c in cfg["categories"].items():
-        t = c.get("then")
-        if not t or "llm" not in t["_chain"]:
-            continue
-        if os.environ.get("LLM_API_KEY"):
-            continue
-        if t["_chain"] == ["llm"]:
-            sys.exit(f"{name}.then uses method 'llm' but LLM_API_KEY is not set")
-        log.warning("%s: LLM_API_KEY is not set, the llm step is disabled%s", name,
-                    " (create_missing will have no effect)" if t["create_missing"] else "")
-        t["_chain"] = [m for m in t["_chain"] if m != "llm"]
+        for depth, t in enumerate(iter_levels(c.get("then")), 1):
+            if "llm" not in t["_chain"]:
+                continue
+            where = f"{name}.then" + ".then" * (depth - 1)
+            if t["_chain"] == ["llm"]:
+                sys.exit(f"{where} uses method 'llm' but LLM_API_KEY is not set")
+            log.warning("%s: LLM_API_KEY is not set, the llm step is disabled%s", where,
+                        " (create_missing will have no effect)" if t["create_missing"] else "")
+            t["_chain"] = [m for m in t["_chain"] if m != "llm"]
 
 
 # --------------------------------------------------------------------------- scanning helpers
@@ -362,14 +386,9 @@ def season_target(show_dir: Path, src: Path, t):
     return show_dir / season_name(seasons, n, t["season_format"])
 
 
-def resolve_target(cfg, api_key, cat, src: Path):
-    """Step 2: the folder the item should end up in (may not exist yet)."""
-    dest_dir = Path(cat["destination"])
-    t = cat.get("then")
-    if not t:
-        return dest_dir
-    folders = list_subfolders(dest_dir)
-    target = None
+def pick_folder(cfg, api_key, t, current: Path, src: Path):
+    """One `then` level: the subfolder of `current` the item belongs in (may not exist yet), or None."""
+    folders = list_subfolders(current)
     for method in t["_chain"]:
         try:
             if method == "local":
@@ -377,19 +396,26 @@ def resolve_target(cfg, api_key, cat, src: Path):
             elif method == "jev":
                 target = match_jev(cfg, api_key, t, folders, src)
             else:
-                target = match_llm(t, folders, src, dest_dir)
+                target = match_llm(t, folders, src, current)
         except Exception as e:  # a failing step falls through to the next one
             log.warning("  %s step failed: %s", method, e)
             continue
         if target:
             log.info("  %s: %s", method, "new folder " + target.name if not target.exists() else "matched folder " + target.name)
+            return target
+    return None
+
+
+def resolve_target(cfg, api_key, cat, src: Path):
+    """The folder the item should end up in (may not exist yet): destination, then each `then` level inside it."""
+    current = Path(cat["destination"])
+    for depth, t in enumerate(iter_levels(cat.get("then")), 1):
+        target = pick_folder(cfg, api_key, t, current, src)
+        if not target:
+            log.info("  level %d: no subfolder found, stopping in %s", depth, current)
             break
-    if not target:
-        log.info("  no subfolder found, using %s", dest_dir)
-        return dest_dir
-    if t["seasons"]:
-        target = season_target(target, src, t)
-    return target
+        current = season_target(target, src, t) if t["seasons"] else target
+    return current
 
 
 # --------------------------------------------------------------------------- applying

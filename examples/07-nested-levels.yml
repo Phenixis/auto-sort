@@ -1,0 +1,34 @@
+# Chain several `then` levels. Each level picks a subfolder of the folder the previous level chose.
+#
+#   inv-march-2025.pdf  ->  /data/documents/2025/Invoices/
+#   Show.S02E01.mkv     ->  /data/shows/Show/Season 02/Extras/   (local, seasons, then Jev)
+#
+# A level that finds nothing stops there: the item stays in the folder reached so far.
+watch_dir: /watch
+max_then_depth: 10        # optional; 10 is the default, 15 the maximum
+
+categories:
+  document:
+    description: A document, ebook, PDF, spreadsheet, text, slides, scan or other non-video file
+    action: move
+    destination: /data/documents
+    then:                                   # level 1: year folder
+      method: jev
+      instructions: "Which year folder does this document belong to?"
+      then:                                 # level 2: inside the year
+        method: jev
+        instructions: "Is this an invoice, a contract or a tax document? Folders are named after the type."
+        confidence_threshold: 0.7
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+    then:                                   # level 1: the show, then its Season folder
+      method: auto
+      seasons: existing
+      then:                                 # level 2: a folder inside the season, e.g. "Extras"
+        method: jev
+        instructions: "Is this a bonus (extras, featurette, behind the scenes) or a regular episode?"
+
+fallback:
+  action: leave

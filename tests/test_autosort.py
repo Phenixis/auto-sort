@@ -244,11 +244,99 @@ class Validation(unittest.TestCase):
             self.check(then={}, action="leave", destination=None)
 
 
+class Nested(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.watch = self.tmp / "watch"
+        self.watch.mkdir()
+        self.docs = self.tmp / "docs"
+        os.environ["LLM_API_KEY"] = "k"
+
+    def cfg(self, then):
+        cat = {"action": "move", "destination": str(self.docs), "then": then, "description": "d"}
+        a.validate_then("document", cat)
+        return {"model": "j", "instructions": "?", "confidence_threshold": 0.6,
+                "categories": {"document": cat}, "fallback": {"action": "leave"}}
+
+    def run_item(self, cfg, name, picks, llm=None):
+        """picks: folder name Jev chooses at each level, in order ('(none of these)' to stop)."""
+        p = touch(self.watch, name)
+        picks = list(picks)
+
+        def http(url, body, headers, label):
+            if label == "Jev":
+                crit = body["questions"]["kind"]["criteria"]
+                if "document" in crit:
+                    return {"answers": {"kind": {"choice": "document", "confidence": 0.99}}}
+                return {"answers": {"kind": {"choice": picks.pop(0), "confidence": 0.95}}}
+            return chat(llm.pop(0))
+        with mock.patch.object(a, "http_json", side_effect=http):
+            a.process(cfg, "k", p, dry_run=False)
+        return p.name
+
+    def test_two_levels(self):
+        (self.docs / "2025" / "Invoices").mkdir(parents=True)
+        (self.docs / "2025" / "Contracts").mkdir()
+        cfg = self.cfg({"method": "jev", "then": {"method": "jev"}})
+        self.run_item(cfg, "inv-march.pdf", ["2025", "Invoices"])
+        self.assertTrue((self.docs / "2025" / "Invoices" / "inv-march.pdf").exists())
+
+    def test_stops_when_a_level_finds_nothing(self):
+        (self.docs / "2025" / "Invoices").mkdir(parents=True)
+        cfg = self.cfg({"method": "jev", "then": {"method": "jev"}})
+        self.run_item(cfg, "misc.pdf", ["2025", "(none of these)"])
+        self.assertTrue((self.docs / "2025" / "misc.pdf").exists())
+
+    def test_three_levels_with_seasons_on_the_middle_one(self):
+        (self.docs / "Show" / "Season 02" / "Extras").mkdir(parents=True)
+        cfg = self.cfg({"method": "local", "seasons": "existing", "then": {"method": "jev"}})
+        self.run_item(cfg, "Show.S02E01.mkv", ["Extras"])
+        self.assertTrue((self.docs / "Show" / "Season 02" / "Extras" / "Show.S02E01.mkv").exists())
+
+    def test_create_only_where_enabled_and_llm_inherited(self):
+        (self.docs / "2025").mkdir(parents=True)
+        cfg = self.cfg({"method": "jev", "llm": {"model": "m"},
+                        "then": {"method": "llm", "create_missing": True}})
+        inner = cfg["categories"]["document"]["then"]["then"]
+        self.assertEqual(inner["llm"]["model"], "m")
+        self.run_item(cfg, "inv.pdf", ["2025"], llm=[{"folder": None, "new_folder": "Invoices", "confidence": 0.9}])
+        self.assertTrue((self.docs / "2025" / "Invoices" / "inv.pdf").exists())
+
+    def test_depth_limit(self):
+        def chain(n):
+            t = {"method": "local"}
+            for _ in range(n - 1):
+                t = {"method": "local", "then": t}
+            return t
+        c = {"action": "move", "destination": "/x", "then": chain(10)}
+        a.validate_then("d", c)                      # 10 is the default limit
+        with self.assertRaises(ValueError):
+            a.validate_then("d", {"action": "move", "destination": "/x", "then": chain(11)})
+        a.validate_then("d", {"action": "move", "destination": "/x", "then": chain(15)}, 15)
+
+    def test_max_then_depth_setting(self):
+        f = self.tmp / "c.yml"
+        base = "categories:\n  x: {description: d, destination: /x}\n"
+        for val, ok in [(15, True), (16, False), (0, False), ('"a"', False)]:
+            f.write_text(f"max_then_depth: {val}\n" + base)
+            if ok:
+                a.load_config(f)
+            else:
+                with self.assertRaises(ValueError):
+                    a.load_config(f)
+
+    def test_nested_errors_name_the_level(self):
+        with self.assertRaisesRegex(ValueError, r"d\.then\.then\.method"):
+            a.validate_then("d", {"action": "move", "destination": "/x", "then": {"then": {"method": "bad"}}})
+        with self.assertRaisesRegex(ValueError, r"d\.then\.then must be a mapping"):
+            a.validate_then("d", {"action": "move", "destination": "/x", "then": {"then": "x"}})
+
+
 class Examples(unittest.TestCase):
     def test_all_examples_load(self):
         files = sorted((Path(__file__).resolve().parent.parent / "examples").glob("*.yml"))
         files.append(Path(__file__).resolve().parent.parent / "config.example.yml")
-        self.assertGreaterEqual(len(files), 6)
+        self.assertGreaterEqual(len(files), 7)
         for f in files:
             with self.subTest(f.name):
                 a.load_config(f)
