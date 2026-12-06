@@ -4,6 +4,13 @@ interval: 30            # seconds between scans
 settle_seconds: 10      # ignore items modified more recently than this (still downloading/copying)
 confidence_threshold: 0.6   # below this, the item goes to `fallback` instead of its guessed category
 model: jev-latest
+
+# Optional: keep logs. Console output is always on. See docs/configuration.md#logging
+# logging:
+#   level: INFO
+#   format: text                  # or json
+#   file: /logs/autosort.log      # rotated
+#   journal: /logs/journal.jsonl  # one JSON line per sorted item: category, confidence, destination
 instructions: "What kind of item is this, judging from its name and contents listing?"
 
 # What to do with every category. Keys are sent to Jev as the possible answers,

@@ -4,6 +4,7 @@ import argparse
 import difflib
 import json
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -17,6 +18,11 @@ from pathlib import Path
 import yaml
 
 log = logging.getLogger("autosort")
+journal_log = logging.getLogger("autosort.journal")   # one JSON line per item; has handlers only if `logging.journal` is set
+journal_log.propagate = False
+journal_log.addHandler(logging.NullHandler())
+LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
+LOG_FORMATS = {"text", "json"}
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
 ACTIONS = {"move", "copy", "hardlink", "symlink", "delete", "leave"}
@@ -64,7 +70,33 @@ def load_config(path):
             raise ValueError(f"config: {name} needs a 'destination' for action '{c['action']}'")
     for name, c in cats.items():
         validate_then(name, c, md)
+    validate_logging(cfg)
     return cfg
+
+
+def validate_logging(cfg):
+    lg = cfg.get("logging")
+    if lg is None:
+        lg = cfg["logging"] = {}
+    if not isinstance(lg, dict):
+        raise ValueError("config: 'logging' must be a mapping")
+    lg.setdefault("level", "INFO")
+    lg.setdefault("format", "text")
+    lg.setdefault("max_size_mb", 5)
+    lg.setdefault("backups", 3)
+    lg["level"] = str(lg["level"]).upper()
+    if lg["level"] not in LOG_LEVELS:
+        raise ValueError(f"config: logging.level must be one of {sorted(LOG_LEVELS)}")
+    if lg["format"] not in LOG_FORMATS:
+        raise ValueError(f"config: logging.format must be one of {sorted(LOG_FORMATS)}")
+    size, backups = lg["max_size_mb"], lg["backups"]
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0:
+        raise ValueError("config: logging.max_size_mb must be a positive number")
+    if isinstance(backups, bool) or not isinstance(backups, int) or backups < 0:
+        raise ValueError("config: logging.backups must be a whole number, 0 or more")
+    for key in ("file", "journal"):
+        if lg.get(key) is not None and not isinstance(lg[key], str):
+            raise ValueError(f"config: logging.{key} must be a file path")
 
 
 def validate_then(name, c, max_depth=DEFAULT_MAX_THEN_DEPTH):
@@ -138,6 +170,63 @@ def prepare_llm(cfg):
             log.warning("%s: LLM_API_KEY is not set, the llm step is disabled%s", where,
                         " (create_missing will have no effect)" if t["create_missing"] else "")
             t["_chain"] = [m for m in t["_chain"] if m != "llm"]
+
+
+# --------------------------------------------------------------------------- logging
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        out = {
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(record.created)),
+            "level": record.levelname,
+            "msg": record.getMessage().strip(),
+        }
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        return json.dumps(out, ensure_ascii=False)
+
+
+def _rotating(path, lg, formatter):
+    p = Path(path)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(
+            p, maxBytes=int(lg["max_size_mb"] * 1024 * 1024), backupCount=int(lg["backups"]), encoding="utf-8")
+    except OSError as e:
+        sys.exit(f"cannot write log file {path}: {e}")
+    h.setFormatter(formatter)
+    return h
+
+
+def setup_logging(cfg):
+    """Console always; plus a rotating log file and a rotating decision journal if configured.
+    The LOG_LEVEL environment variable, when set, overrides `logging.level`."""
+    lg = cfg["logging"]
+    level = (os.environ.get("LOG_LEVEL") or lg["level"]).upper()
+    if level not in LOG_LEVELS:
+        sys.exit(f"LOG_LEVEL must be one of {sorted(LOG_LEVELS)}")
+    fmt = JsonFormatter() if lg["format"] == "json" else logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        root.removeHandler(h)
+        h.close()
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    root.addHandler(console)
+    if lg.get("file"):
+        root.addHandler(_rotating(lg["file"], lg, fmt))
+    root.setLevel(level)
+    for h in list(journal_log.handlers):
+        journal_log.removeHandler(h)
+        h.close()
+    journal_log.addHandler(logging.NullHandler())
+    if lg.get("journal"):
+        journal_log.addHandler(_rotating(lg["journal"], lg, logging.Formatter("%(message)s")))
+    journal_log.setLevel(logging.INFO)
+
+
+def journal(rec):
+    journal_log.info(json.dumps({k: v for k, v in rec.items() if v is not None}, ensure_ascii=False))
 
 
 # --------------------------------------------------------------------------- scanning helpers
@@ -489,19 +578,32 @@ def run_hook(cfg_cat, category, src, dest, conf):
 
 
 def process(cfg, api_key, p: Path, dry_run):
-    state = describe(p)
-    criteria = {name: c.get("description") for name, c in cfg["categories"].items()}
-    choice, conf = classify(cfg, api_key, state, criteria, cfg["instructions"])
-    log.info("%s -> %s (confidence %.2f)", p.name, choice, conf)
-    if conf < cfg["confidence_threshold"]:
-        log.info("  below threshold %.2f, using fallback", cfg["confidence_threshold"])
-        choice, cat = "fallback", cfg["fallback"]
-    else:
-        cat = cfg["categories"][choice]
-    dest_dir = resolve_target(cfg, api_key, cat, p) if cat.get("then") else None
-    dest = apply(cat, p, dry_run, dest_dir)
-    if not dry_run:
-        run_hook(cat, choice, p, dest, conf)
+    rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "item": p.name, "source": str(p), "dry_run": dry_run}
+    try:
+        state = describe(p)
+        criteria = {name: c.get("description") for name, c in cfg["categories"].items()}
+        choice, conf = classify(cfg, api_key, state, criteria, cfg["instructions"])
+        log.info("%s -> %s (confidence %.2f)", p.name, choice, conf)
+        rec.update(category=choice, confidence=round(conf, 3))
+        if conf < cfg["confidence_threshold"]:
+            log.info("  below threshold %.2f, using fallback", cfg["confidence_threshold"])
+            rec["guessed"], rec["category"] = choice, "fallback"
+            choice, cat = "fallback", cfg["fallback"]
+        else:
+            cat = cfg["categories"][choice]
+        dest_dir = resolve_target(cfg, api_key, cat, p) if cat.get("then") else None
+        dest = apply(cat, p, dry_run, dest_dir)
+        rec.update(action=cat["action"], dest=str(dest) if dest else None)
+        if dest and cat.get("destination"):
+            rel = dest.parent.relative_to(Path(cat["destination"])) if dest.parent.is_relative_to(Path(cat["destination"])) else None
+            rec["subfolder"] = str(rel) if rel and str(rel) != "." else None
+        if not dry_run:
+            run_hook(cat, choice, p, dest, conf)
+    except Exception as e:
+        rec["error"] = str(e)
+        journal(rec)
+        raise
+    journal(rec)
 
 
 def scan(cfg, api_key, dry_run, seen_unsure):
@@ -509,6 +611,7 @@ def scan(cfg, api_key, dry_run, seen_unsure):
     now = time.time()
     for p in sorted(watch.iterdir()):
         if is_ignored(p) or p.is_symlink():
+            log.debug("skip %s (hidden, temporary or symlink)", p.name)
             continue
         # items the fallback left in place are only retried when they change
         try:
@@ -516,8 +619,10 @@ def scan(cfg, api_key, dry_run, seen_unsure):
         except OSError:
             continue
         if now - mtime < cfg["settle_seconds"] or has_temp_files(p):
+            log.debug("skip %s (still being written)", p.name)
             continue
         if seen_unsure.get(p) == mtime:
+            log.debug("skip %s (left in place and unchanged)", p.name)
             continue
         try:
             process(cfg, api_key, p, dry_run)
@@ -540,6 +645,7 @@ def main():
     if not api_key:
         sys.exit("TYPESAFE_API_KEY is not set (get one at https://console.typesafe.ai/keys)")
     cfg = load_config(args.config)
+    setup_logging(cfg)
     prepare_llm(cfg)
     if not Path(cfg["watch_dir"]).is_dir():
         sys.exit(f"watch_dir does not exist: {cfg['watch_dir']}")

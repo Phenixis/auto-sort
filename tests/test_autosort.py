@@ -1,3 +1,6 @@
+import io
+import json
+import logging
 import os
 import sys
 import tempfile
@@ -330,6 +333,121 @@ class Nested(unittest.TestCase):
             a.validate_then("d", {"action": "move", "destination": "/x", "then": {"then": {"method": "bad"}}})
         with self.assertRaisesRegex(ValueError, r"d\.then\.then must be a mapping"):
             a.validate_then("d", {"action": "move", "destination": "/x", "then": {"then": "x"}})
+
+
+class Logging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        os.environ.pop("LOG_LEVEL", None)
+        os.environ["LLM_API_KEY"] = "k"
+        patcher = mock.patch("sys.stderr", io.StringIO())   # keep the console handler quiet
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.reset)
+
+    def reset(self):
+        a.setup_logging({"logging": {"level": "INFO", "format": "text", "max_size_mb": 5, "backups": 3}})
+        logging.getLogger().setLevel(logging.WARNING)
+
+    def lg(self, **kw):
+        cfg = {"logging": kw}
+        a.validate_logging(cfg)
+        return cfg
+
+    def test_defaults_and_validation(self):
+        lg = self.lg()["logging"]
+        self.assertEqual((lg["level"], lg["format"], lg["max_size_mb"], lg["backups"]), ("INFO", "text", 5, 3))
+        self.assertEqual(self.lg(level="debug")["logging"]["level"], "DEBUG")
+        for bad in [{"level": "LOUD"}, {"format": "xml"}, {"max_size_mb": 0}, {"backups": -1}, {"file": 3}, {"journal": []}]:
+            with self.assertRaises(ValueError, msg=bad):
+                self.lg(**bad)
+        with self.assertRaises(ValueError):
+            cfg = {"logging": "x"}
+            a.validate_logging(cfg)
+
+    def test_file_text_and_json(self):
+        for fmt in ("text", "json"):
+            f = self.tmp / fmt / "app.log"
+            a.setup_logging(self.lg(file=str(f), format=fmt, level="INFO"))
+            a.log.info("hello %s", "world")
+            a.log.debug("hidden")
+            for h in logging.getLogger().handlers:
+                h.flush()
+            lines = f.read_text().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            if fmt == "json":
+                rec = json.loads(lines[0])
+                self.assertEqual((rec["level"], rec["msg"]), ("INFO", "hello world"))
+                self.assertIn("time", rec)
+            else:
+                self.assertTrue(lines[0].endswith("INFO hello world"))
+
+    def test_env_overrides_level(self):
+        f = self.tmp / "a.log"
+        os.environ["LOG_LEVEL"] = "DEBUG"
+        try:
+            a.setup_logging(self.lg(file=str(f), level="ERROR"))
+            a.log.debug("dbg")
+        finally:
+            del os.environ["LOG_LEVEL"]
+        self.assertIn("dbg", f.read_text())
+
+    def test_rotation(self):
+        f = self.tmp / "r.log"
+        a.setup_logging(self.lg(file=str(f), max_size_mb=0.01, backups=2))
+        for i in range(400):
+            a.log.info("line %d %s", i, "x" * 50)
+        self.assertTrue((self.tmp / "r.log.1").exists())
+        self.assertFalse((self.tmp / "r.log.3").exists())
+
+    def test_unwritable_file_exits(self):
+        blocker = self.tmp / "blocker"
+        blocker.write_text("x")
+        with self.assertRaises(SystemExit):
+            a.setup_logging(self.lg(file=str(blocker / "sub" / "a.log")))
+
+    def test_journal_records_decisions(self):
+        j = self.tmp / "j" / "journal.jsonl"
+        a.setup_logging(self.lg(journal=str(j)))
+        watch = self.tmp / "watch"
+        cfg, _, shows = make_cfg(self.tmp, method="local", seasons="create")
+        (shows / "The Bear (2022)").mkdir()
+        cfg["fallback"] = {"action": "leave"}
+        cfg["categories"]["show"].pop("llm", None)
+
+        def http(url, body, headers, label):
+            return {"answers": {"kind": {"choice": "show", "confidence": 0.9}}}
+        with mock.patch.object(a, "http_json", side_effect=http):
+            a.process(cfg, "k", touch(watch, "The.Bear.S01E01.mkv"), dry_run=False)
+            a.process(cfg, "k", touch(watch, "Other.S01E01.mkv"), dry_run=True)
+            cfg["confidence_threshold"] = 0.99
+            a.process(cfg, "k", touch(watch, "weird.bin"), dry_run=False)
+        with mock.patch.object(a, "http_json", side_effect=RuntimeError("api down")):
+            with self.assertRaises(RuntimeError):
+                a.process(cfg, "k", touch(watch, "x.mkv"), dry_run=False)
+        for h in journal_handlers():
+            h.flush()
+        recs = [json.loads(line) for line in j.read_text().splitlines()]
+        self.assertEqual(len(recs), 4)
+        r = recs[0]
+        self.assertEqual((r["item"], r["category"], r["action"], r["dry_run"]), ("The.Bear.S01E01.mkv", "show", "move", False))
+        self.assertEqual(r["subfolder"], "The Bear (2022)/Season 01")
+        self.assertTrue(r["dest"].endswith("The Bear (2022)/Season 01/The.Bear.S01E01.mkv"))
+        self.assertEqual(r["confidence"], 0.9)
+        self.assertTrue(recs[1]["dry_run"])
+        self.assertNotIn("subfolder", recs[1])
+        self.assertEqual((recs[2]["category"], recs[2]["guessed"]), ("fallback", "show"))
+        self.assertNotIn("dest", recs[2])
+        self.assertEqual(recs[3]["error"], "api down")
+
+    def test_journal_off_prints_nothing(self):
+        a.setup_logging(self.lg())
+        self.assertFalse(a.journal_log.propagate)
+        a.journal({"item": "x"})  # must not raise or reach the console
+
+
+def journal_handlers():
+    return [h for h in a.journal_log.handlers if hasattr(h, "flush")]
 
 
 class Examples(unittest.TestCase):

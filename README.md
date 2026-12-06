@@ -143,7 +143,11 @@ Name collisions never overwrite: `movie.mkv` becomes `movie (1).mkv`.
 | `TYPESAFE_API_KEY` | **Required.** |
 | `LLM_API_KEY`, `LLM_ENDPOINT` | Only for the optional LLM step of `then`: key and base URL of an OpenAI-compatible API (see [docs](docs/configuration.md#the-llm-step)). |
 | `AUTOSORT_CONFIG` | Config path (default `/config/config.yml`). |
-| `LOG_LEVEL` | `INFO` (default) or `DEBUG`. |
+| `LOG_LEVEL` | `INFO` (default), `DEBUG`, `WARNING` or `ERROR`. Overrides `logging.level`. |
+
+## Logging
+
+Logs go to the console. Add a `logging:` block to also write a rotating log file (text or JSON) and a journal with one JSON line per sorted item (category, confidence, destination, errors). See [docs/configuration.md#logging](docs/configuration.md#logging).
 
 ## Publishing your own image
 
