@@ -1,0 +1,39 @@
+# The second step is not only for TV shows.
+#
+# * document: Jev chooses among the subfolders you already have (invoices, contracts, ...).
+#   `local` matching only understands show names, so it is skipped with method: jev.
+# * anime: same as shows, with its own library and a fansub-friendly description.
+watch_dir: /watch
+
+categories:
+  document:
+    description: A document, ebook, PDF, spreadsheet, text, slides, scan or other non-video file
+    action: move
+    destination: /data/documents
+    then:
+      method: jev
+      instructions: >-
+        Which folder fits this document best, judging from its name? Folders are topics
+        such as invoices, contracts, taxes or manuals.
+      confidence_threshold: 0.7   # unsure documents stay at the top of /data/documents
+  anime:
+    description: Japanese animated series, often with fansub group tags like [SubsPlease] and " - 05" episode numbers
+    action: move
+    destination: /data/anime
+    then:
+      method: auto
+      seasons: existing
+  show:
+    description: A live-action TV series episode or season (S01E02, 1x02, "Season")
+    action: move
+    destination: /data/shows
+    then:
+      seasons: existing
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+
+fallback:
+  action: move
+  destination: /data/unsorted

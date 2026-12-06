@@ -1,0 +1,207 @@
+# Configuration reference
+
+All settings live in one YAML file (`config.yml`, or the path in `AUTOSORT_CONFIG`). Paths are paths **inside the container**. Ready-made files are in [`examples/`](../examples).
+
+- [How an item is processed](#how-an-item-is-processed)
+- [Top-level settings](#top-level-settings)
+- [Categories](#categories)
+- [`then`: the second step](#then-the-second-step)
+  - [Methods](#methods)
+  - [Seasons](#seasons)
+  - [The LLM step](#the-llm-step)
+- [Environment variables](#environment-variables)
+- [Privacy and cost](#privacy-and-cost)
+- [Safety](#safety)
+- [Troubleshooting](#troubleshooting)
+- [Limits](#limits)
+
+## How an item is processed
+
+```
+/watch/The.Bear.S03E07.1080p.mkv
+   │
+   ├─ Step 1  Jev picks the category ............ "show"  (confidence 0.97)
+   │
+   ├─ Step 2  (only if the category has `then`) pick the subfolder
+   │            1. local   name matches an existing folder?  ─ yes → The Bear (2022)
+   │            2. jev     Jev picks among existing folders       (only if 1 found nothing)
+   │            3. llm     an LLM picks or names a folder (only if 2 found nothing)
+   │            then, if `seasons` is on: Season 03 inside it
+   │
+   └─ Action  move / copy / hardlink / symlink  →  /data/shows/The Bear (2022)/Season 03/
+                then the optional `command` runs
+```
+
+The steps stop at the first one that finds a folder, so most items never reach the paid ones. The item is moved **once**, straight to its final place.
+
+## Top-level settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `watch_dir` | `/watch` | Folder to scan. Top-level files **and folders** are each one item. |
+| `interval` | `30` | Seconds between scans. |
+| `settle_seconds` | `10` | Skip items modified more recently than this (still being copied). Items with `.part`, `.crdownload`, `.!qb`... are always skipped. |
+| `confidence_threshold` | `0.6` | Step 1: below this, the item uses `fallback`. |
+| `model` | `jev-latest` | Jev model. Pin e.g. `jev-1.14.0` so behaviour doesn't shift on upgrades. |
+| `instructions` | generic | The question Jev answers in step 1. |
+| `categories` | required | See below. |
+| `fallback` | `action: leave` | Same fields as a category (except `then`). Used for low-confidence items. |
+
+## Categories
+
+Each key under `categories` is one possible answer of step 1.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `description` | none | Tells Jev what the category means. Better descriptions, better results. |
+| `action` | `move` | `move`, `copy`, `hardlink`, `symlink`, `delete`, `leave`. |
+| `destination` | none | Target folder, created if missing. Required unless `delete`/`leave`. |
+| `then` | none | The [second step](#then-the-second-step). Needs an action that places the item. |
+| `command` | none | Shell command run after the item is placed. Env vars: `AUTOSORT_CATEGORY`, `AUTOSORT_NAME`, `AUTOSORT_SOURCE`, `AUTOSORT_DEST` (the **final** path, including subfolders), `AUTOSORT_CONFIDENCE`. |
+
+Name collisions never overwrite: `ep.mkv` becomes `ep (1).mkv`.
+
+## `then`: the second step
+
+Add `then:` to a category to choose a **subfolder of its `destination`**. Without `then`, nothing changes.
+
+```yaml
+show:
+  action: move
+  destination: /data/shows
+  then:
+    method: auto
+    seasons: create
+    create_missing: true
+    confidence_threshold: 0.8
+    instructions: "Which show is this episode from?"
+    season_format: "Season {n:02d}"
+    llm:
+      model: gpt-4o-mini
+      confidence_threshold: 0.8
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `method` | `auto` | Which steps may run: `auto` (local, then jev, then llm if `llm.model` is set), or exactly one of `local`, `jev`, `llm`. |
+| `seasons` | `false` | `false`: stay in the show folder. `existing`: use a matching `Season N` folder if there is one. `create` (or `true`): also create it when missing. See [Seasons](#seasons). |
+| `season_format` | `Season {n:02d}` | Name for a new season folder when the show has no season folder to copy the style from. `{n}` is the season number. |
+| `create_missing` | `false` | Allow creating a folder for a show that has none. Only the `llm` step can name it, so this needs `method: auto` or `llm`. |
+| `confidence_threshold` | `0.8` | The `jev` step must be at least this sure. |
+| `instructions` | "Which existing folder does this item belong in? For TV episodes, folders are named after the show." | The question given to the `jev` and `llm` steps. Change it for non-TV categories. |
+| `llm` | see below | Settings for the `llm` step. |
+
+If no step finds a folder, the item goes directly in `destination`, as it would without `then`. If a step errors (network, bad key), it logs a warning and the next step is tried.
+
+### Methods
+
+| Method | Cost | Sends data out | What it handles |
+|---|---|---|---|
+| `local` | free | no | Names that contain the show's title: `The.Bear.S03E07.1080p.mkv` → `The Bear (2022)`. Ignores year suffixes, quality tags, `[group]` prefixes. Tolerates typos in titles of 8+ characters (`Severence`). Titles under 8 characters must match exactly, so `Bones` never lands in `Bone`. If two folders match equally (`Doctor Who (1963)` and `(2005)`), a year in the item name decides, otherwise the step passes. |
+| `jev` | one Jev call | folder names + item name | Names that don't resemble the folder: `Shingeki.no.Kyojin.S04E01` → `Attack on Titan`. Jev may answer "none of these". Up to 254 folders. |
+| `llm` | one LLM call | folder names + item name | Everything above, plus deciding that the show is **new** and naming its folder. |
+
+Use `method: jev` or `llm` for categories that aren't TV shows: `local` only understands show titles.
+
+### Seasons
+
+With `seasons` on, once a show folder is found the season is read from the item name (`S03E07`, `3x07`) and:
+
+1. a matching folder in the show folder is used, whatever its style: `Season 3`, `Season 03`, `S03`, `Saison 3`, `Staffel 3`;
+2. otherwise, with `seasons: create`, a new folder is created **in the style of the show's existing season folders** (`Season 1`, `Season 2` → `Season 3`; `S01` → `S02`). If the show has no season folder yet, `season_format` is used;
+3. a show folder that has episodes directly inside it and no season folders is considered flat and left flat;
+4. names with no season and episode number (anime `Title - 05`, season packs `Show.S03.1080p`) go in the show folder itself.
+
+### The LLM step
+
+The last resort of `auto`. It is the only step that can decide a show is new and create its folder.
+
+It talks to any **OpenAI-compatible** chat API (OpenAI, OpenRouter, Ollama, LM Studio, a LiteLLM proxy, Anthropic's compatibility endpoint...). The server and key come from the environment, the model from the config:
+
+```sh
+# .env
+LLM_API_KEY=sk-...
+LLM_ENDPOINT=https://api.openai.com/v1      # optional, this is the default
+```
+
+```yaml
+then:
+  method: auto
+  create_missing: true
+  llm:
+    model: gpt-4o-mini           # required: a model your LLM_ENDPOINT serves
+    confidence_threshold: 0.7    # default
+```
+
+| Setting | Where | Default | Meaning |
+|---|---|---|---|
+| `LLM_API_KEY` | environment | none | Sent as `Authorization: Bearer ...`. Never read from the config file. Use any non-empty value for a server that doesn't check it. |
+| `LLM_ENDPOINT` | environment | `https://api.openai.com/v1` | Base URL. `/chat/completions` is appended (a URL already ending in it is used as is). |
+| `llm.model` | config | none | Model name sent to the endpoint. **Setting it is what turns the llm step on** in `auto`; it is required with `create_missing` or `method: llm`. A small, cheap model is enough: the task is easy. |
+| `llm.confidence_threshold` | config | `0.7` | The model reports its own confidence; below this, nothing is chosen and nothing is created. |
+
+Examples of `LLM_ENDPOINT`:
+
+| Service | `LLM_ENDPOINT` |
+|---|---|
+| OpenAI | `https://api.openai.com/v1` |
+| Anthropic (Claude) | `https://api.anthropic.com/v1` |
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| Ollama on the same compose network | `http://ollama:11434/v1` |
+
+The endpoint must support chat completions. The model is asked to answer with only a JSON object; a reply wrapped in a code fence or a sentence is still understood.
+
+The model sees the item name, extension, size (or the file list for folders) and the names of the existing folders. It answers an existing folder, a new folder name (only if `create_missing: true`), or neither. It is told to copy the naming style of your folders (`Title (Year)`), and to leave the year out when unsure.
+
+If `LLM_API_KEY` is not set, the `llm` step is disabled with a warning and `auto` continues without it (so nothing gets created). With `method: llm` the program refuses to start.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `TYPESAFE_API_KEY` | **Required.** Jev. |
+| `LLM_API_KEY` | Key for the LLM step. |
+| `LLM_ENDPOINT` | Base URL of an OpenAI-compatible API (default `https://api.openai.com/v1`). |
+| `AUTOSORT_CONFIG` | Config path (default `/config/config.yml`). |
+| `LOG_LEVEL` | `INFO` (default) or `DEBUG`. |
+
+Put keys in the `.env` file next to `docker-compose.yml` and pass them in the compose `environment:` section. Never put them in `config.yml`.
+
+## Privacy and cost
+
+- **Jev** and the **LLM** only see names, extensions, sizes, file lists of folders, and the names of your existing subfolders. Never file contents.
+- `local` runs on your machine and sends nothing.
+- With `auto`, cost is: 1 Jev call per item, plus 1 more when no folder name matches locally, plus 1 LLM call when Jev finds nothing either. In a library where most episodes belong to known shows, nearly all items cost only the first call.
+- `--dry-run` still makes these calls (so you can see the decisions) but never touches a file or creates a folder.
+
+## Safety
+
+- File names are untrusted input. The LLM is told to ignore instructions in them, and its answer is **validated in code**: an existing-folder answer must match a real folder, and a new folder name must be a single plain name (no `/`, `\`, `..`, hidden names, control characters, or more than 120 characters; `: * ? " < > |` are removed). It can never write outside `destination`.
+- Nothing is ever overwritten.
+- Unsure answers end up in `destination` (not in a wrong or made-up folder).
+
+Try a new config with:
+
+```sh
+docker compose run --rm autosort --once --dry-run
+```
+
+and read the log: each decision is shown (`local: matched folder ...`, `llm answer: ...`, `move -> ...`).
+
+## Troubleshooting
+
+| Log line | Meaning |
+|---|---|
+| `no subfolder found, using /data/shows` | No step matched. Add the folder yourself, or enable `create_missing`. |
+| `jev folder choice: (none of these)` | Jev decided it's a different show. |
+| `llm answer: ... (confidence 0.40)` | Below `llm.confidence_threshold`; nothing was created. |
+| `llm named a folder that does not exist` | The model invented a folder; ignored. |
+| `show: LLM_API_KEY is not set, the llm step is disabled` | The key isn't reaching the container. Check `.env` and the compose `environment:` section. |
+| `llm step failed: LLM API 401` | Wrong key or endpoint for that step; the next step was tried. |
+
+## Limits
+
+- A **folder** item (e.g. `The.Bear.S03E02.1080p/` with an mkv and an nfo) is moved as a whole into the show/season folder.
+- Season packs and whole-show folders are not unpacked or renamed.
+- Existing folders are never renamed or merged. Two folders for the same show (`The Bear` and `The Bear (2022)`) will both match, and the item is then left to Jev/the LLM to decide.
+- Season detection reads `SxxEyy` and `NxYY`. Absolute anime numbering (`- 105`) has no season, so it goes in the show folder.

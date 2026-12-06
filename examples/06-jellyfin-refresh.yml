@@ -1,0 +1,22 @@
+# Combine the second step with a command. `command` runs once the item is in its FINAL place,
+# so AUTOSORT_DEST is the full path including the show and season folder.
+watch_dir: /watch
+
+categories:
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+    then:
+      method: auto
+      seasons: existing
+    command: |
+      echo "filed at $AUTOSORT_DEST"
+      curl -s -X POST "http://jellyfin:8096/Library/Refresh?api_key=XXX"
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+
+fallback:
+  action: leave        # unsure items stay in the inbox until they change

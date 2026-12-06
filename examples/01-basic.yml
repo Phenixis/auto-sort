@@ -1,0 +1,21 @@
+# The simplest setup: three categories, no second step.
+# Every show lands flat in /data/shows.
+watch_dir: /watch
+
+categories:
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+  document:
+    description: A document, ebook, PDF, spreadsheet, text, slides, scan or other non-video file
+    action: move
+    destination: /data/documents
+
+fallback:
+  action: move
+  destination: /data/unsorted

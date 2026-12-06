@@ -1,0 +1,258 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import autosort as a  # noqa: E402
+
+
+def make_cfg(root, **then):
+    shows = root / "shows"
+    shows.mkdir(exist_ok=True)
+    t = {"method": "auto", "seasons": "create", "llm": {"model": "m"}, **then}
+    cat = {"action": "move", "destination": str(shows), "then": t, "description": "tv"}
+    cfg = {"model": "jev-latest", "instructions": "?", "confidence_threshold": 0.6,
+           "categories": {"show": cat}, "fallback": {"action": "leave"}}
+    a.validate_then("show", cat)
+    return cfg, cat, shows
+
+
+def touch(root, rel):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("x")
+    return p
+
+
+class Names(unittest.TestCase):
+    def test_norm_title(self):
+        for name, want in [
+            ("The.Bear.S03E02.1080p.WEB.mkv", "the bear"),
+            ("The Bear (2022)", "the bear"),
+            ("[SubsPlease] Attack on Titan - 05 (1080p).mkv", "attack on titan"),
+            ("Doctor.Who.2005.S14E01.mkv", "doctor who"),
+            ("1923.S01E01.mkv", "1923"),
+        ]:
+            self.assertEqual(a.norm_title(name), want, name)
+
+    def test_season_number(self):
+        self.assertEqual(a.season_number("The.Bear.S03E07.mkv"), 3)
+        self.assertEqual(a.season_number("Show 2x05.mkv"), 2)
+        self.assertIsNone(a.season_number("Show.S03.1080p"))
+        self.assertIsNone(a.season_number("[Grp] Show - 05.mkv"))
+
+    def test_clean_folder_name(self):
+        self.assertEqual(a.clean_folder_name("Star Trek: Picard (2020)"), "Star Trek Picard (2020)")
+        for bad in ["../x", "a/b", "a\\b", "..", ".hidden", "", None, "x" * 200]:
+            self.assertIsNone(a.clean_folder_name(bad), bad)
+
+
+class Local(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def folders(self, *names):
+        for n in names:
+            (self.tmp / n).mkdir()
+        return a.list_subfolders(self.tmp)
+
+    def test_match_and_typo(self):
+        f = self.folders("The Bear (2022)", "Severance")
+        self.assertEqual(a.match_local(f, "The.Bear.S03E01.mkv").name, "The Bear (2022)")
+        self.assertEqual(a.match_local(f, "Severence.S01E03.mkv").name, "Severance")
+        self.assertIsNone(a.match_local(f, "Brand.New.Show.S01E01.mkv"))
+
+    def test_short_titles_are_exact_only(self):
+        f = self.folders("Bone")
+        self.assertIsNone(a.match_local(f, "Bones.S01E01.mkv"))
+
+    def test_year_disambiguates(self):
+        f = self.folders("Doctor Who (1963)", "Doctor Who (2005)")
+        self.assertEqual(a.match_local(f, "Doctor.Who.2005.S14E01.mkv").name, "Doctor Who (2005)")
+        self.assertIsNone(a.match_local(f, "Doctor.Who.S14E01.mkv"))
+
+
+class Seasons(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.t = {"seasons": "create", "season_format": "Season {n:02d}"}
+
+    def test_existing_season(self):
+        (self.tmp / "Season 03").mkdir()
+        self.assertEqual(a.season_target(self.tmp, Path("X.S03E07.mkv"), self.t), self.tmp / "Season 03")
+
+    def test_new_season_copies_style(self):
+        (self.tmp / "Season 1").mkdir()
+        self.assertEqual(a.season_target(self.tmp, Path("X.S02E01.mkv"), self.t).name, "Season 2")
+        for d in self.tmp.iterdir():
+            d.rmdir()
+        (self.tmp / "S01").mkdir()
+        self.assertEqual(a.season_target(self.tmp, Path("X.S10E01.mkv"), self.t).name, "S10")
+
+    def test_empty_show_uses_format(self):
+        self.assertEqual(a.season_target(self.tmp, Path("X.S02E01.mkv"), self.t).name, "Season 02")
+
+    def test_flat_show_stays_flat(self):
+        touch(self.tmp, "X.S01E01.mkv")
+        self.assertEqual(a.season_target(self.tmp, Path("X.S02E01.mkv"), self.t), self.tmp)
+
+    def test_existing_mode_never_creates(self):
+        self.t["seasons"] = "existing"
+        self.assertEqual(a.season_target(self.tmp, Path("X.S02E01.mkv"), self.t), self.tmp)
+
+
+def chat(answer):
+    import json
+    return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.watch = self.tmp / "watch"
+        self.watch.mkdir()
+        os.environ["LLM_API_KEY"] = "k"
+        os.environ.pop("LLM_ENDPOINT", None)
+
+    def run_item(self, cfg, name, http):
+        p = touch(self.watch, name)
+        with mock.patch.object(a, "http_json", side_effect=http):
+            a.process(cfg, "jevkey", p, dry_run=False)
+
+    @staticmethod
+    def jev_step1(url, body, headers, label):
+        return {"answers": {"kind": {"choice": "show", "confidence": 0.95}}}
+
+    def test_episode_into_existing_season_no_extra_calls(self):
+        cfg, _, shows = make_cfg(self.tmp)
+        (shows / "The Bear (2022)" / "Season 03").mkdir(parents=True)
+        calls = []
+
+        def http(*args):
+            calls.append(args[3])
+            return self.jev_step1(*args)
+        self.run_item(cfg, "The.Bear.S03E07.1080p.mkv", http)
+        self.assertTrue((shows / "The Bear (2022)" / "Season 03" / "The.Bear.S03E07.1080p.mkv").exists())
+        self.assertEqual(calls, ["Jev"])  # only step 1 hit the network
+
+    def test_jev_picks_folder_for_odd_name(self):
+        cfg, _, shows = make_cfg(self.tmp, seasons="existing")
+        (shows / "Attack on Titan").mkdir()
+
+        def http(url, body, headers, label):
+            if "NONE" in str(body) or "(none of these)" in str(body.get("questions")):
+                return {"answers": {"kind": {"choice": "Attack on Titan", "confidence": 0.9}}}
+            return self.jev_step1(url, body, headers, label)
+        self.run_item(cfg, "Shingeki.no.Kyojin.S04E01.mkv", http)
+        self.assertTrue((shows / "Attack on Titan" / "Shingeki.no.Kyojin.S04E01.mkv").exists())
+
+    def test_llm_creates_folder_and_season(self):
+        cfg, _, shows = make_cfg(self.tmp, create_missing=True)
+        (shows / "The Bear (2022)").mkdir()
+
+        def http(url, body, headers, label):
+            if label == "Jev" and "kind" in body["questions"] and "(none of these)" in body["questions"]["kind"]["criteria"]:
+                return {"answers": {"kind": {"choice": "(none of these)", "confidence": 0.9}}}
+            if label == "Jev":
+                return self.jev_step1(url, body, headers, label)
+            return chat({"folder": None, "new_folder": "Severance (2022)", "confidence": 0.95})
+        self.run_item(cfg, "Severance.S01E01.mkv", http)
+        self.assertTrue((shows / "Severance (2022)" / "Season 01" / "Severance.S01E01.mkv").exists())
+
+    def test_llm_path_traversal_and_low_confidence_ignored(self):
+        for answer in [
+            {"folder": None, "new_folder": "../../etc", "confidence": 0.99},
+            {"folder": None, "new_folder": "Fine Show", "confidence": 0.2},
+            {"folder": "Not There", "new_folder": None, "confidence": 0.99},
+        ]:
+            tmp = Path(tempfile.mkdtemp())
+            self.tmp = tmp
+            cfg, _, shows = make_cfg(tmp, create_missing=True, method="llm")
+            (shows / "Other").mkdir()
+            (tmp / "watch").mkdir()
+            self.watch = tmp / "watch"
+
+            def http(url, body, headers, label, answer=answer):
+                if label == "Jev":
+                    return self.jev_step1(url, body, headers, label)
+                return chat(answer)
+            self.run_item(cfg, "Some.Show.S01E01.mkv", http)
+            self.assertTrue((shows / "Some.Show.S01E01.mkv").exists(), answer)
+            self.assertEqual(sorted(d.name for d in shows.iterdir() if d.is_dir()), ["Other"])
+
+    def test_step2_failure_falls_back_to_destination(self):
+        cfg, _, shows = make_cfg(self.tmp, method="llm", create_missing=True)
+
+        def http(url, body, headers, label):
+            if label == "Jev":
+                return self.jev_step1(url, body, headers, label)
+            raise RuntimeError("boom")
+        self.run_item(cfg, "X.S01E01.mkv", http)
+        self.assertTrue((shows / "X.S01E01.mkv").exists())
+
+    def test_endpoint_and_fenced_json(self):
+        cfg, _, shows = make_cfg(self.tmp, method="llm", create_missing=True)
+        os.environ["LLM_ENDPOINT"] = "http://localhost:11434/v1/"
+        seen = {}
+
+        def http(url, body, headers, label):
+            if label == "Jev":
+                return self.jev_step1(url, body, headers, label)
+            seen.update(url=url, auth=headers["Authorization"])
+            reply = 'Sure!\n```json\n{"folder": null, "new_folder": "New One", "confidence": 0.9}\n```'
+            return {"choices": [{"message": {"content": reply}}]}
+        self.run_item(cfg, "New.One.S01E01.mkv", http)
+        self.assertEqual(seen, {"url": "http://localhost:11434/v1/chat/completions", "auth": "Bearer k"})
+        self.assertTrue((shows / "New One" / "Season 01" / "New.One.S01E01.mkv").exists())
+
+    def test_llm_url(self):
+        for env, want in [(None, "https://api.openai.com/v1/chat/completions"),
+                          ("https://x.test/v1", "https://x.test/v1/chat/completions"),
+                          ("https://x.test/v1/chat/completions", "https://x.test/v1/chat/completions")]:
+            os.environ.pop("LLM_ENDPOINT", None)
+            if env:
+                os.environ["LLM_ENDPOINT"] = env
+            self.assertEqual(a.llm_url(), want)
+        os.environ.pop("LLM_ENDPOINT", None)
+
+
+class Validation(unittest.TestCase):
+    def check(self, **c):
+        c = {"action": "move", "destination": "/x", **c}
+        a.validate_then("show", c)
+        return c["then"]
+
+    def test_defaults(self):
+        t = self.check(then={})
+        self.assertEqual(t["_chain"], ["local", "jev"])  # no llm.model: llm step off
+        self.assertEqual(self.check(then={"llm": {"model": "m"}})["_chain"], ["local", "jev", "llm"])
+        self.assertIs(t["seasons"], False)
+
+    def test_seasons_true_means_create(self):
+        self.assertEqual(self.check(then={"seasons": True})["seasons"], "create")
+
+    def test_errors(self):
+        self.check(then={"method": "local"})  # llm.model only needed when the llm step can run
+        for then in [{"method": "x"}, {"seasons": "maybe"}, {"create_missing": True, "method": "local"},
+                     {"create_missing": True}, {"method": "llm"}, {"season_format": "Season {x}"}]:
+            with self.assertRaises(ValueError, msg=then):
+                self.check(then=then)
+        with self.assertRaises(ValueError):
+            self.check(then={}, action="leave", destination=None)
+
+
+class Examples(unittest.TestCase):
+    def test_all_examples_load(self):
+        files = sorted((Path(__file__).resolve().parent.parent / "examples").glob("*.yml"))
+        files.append(Path(__file__).resolve().parent.parent / "config.example.yml")
+        self.assertGreaterEqual(len(files), 6)
+        for f in files:
+            with self.subTest(f.name):
+                a.load_config(f)
+
+
+if __name__ == "__main__":
+    unittest.main()

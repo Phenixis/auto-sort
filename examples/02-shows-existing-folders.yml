@@ -1,0 +1,25 @@
+# Put episodes into the show folders you already have. Free and private:
+# no LLM key needed, and nothing is ever created.
+#
+#   The.Bear.S03E07.1080p.mkv  ->  /data/shows/The Bear (2022)/Season 03/
+#   Shingeki.no.Kyojin.S04E01  ->  /data/shows/Attack on Titan/   (Jev recognises it)
+#   Some.Unknown.Show.S01E01   ->  /data/shows/                   (no folder matches)
+watch_dir: /watch
+
+categories:
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+    then:
+      method: auto              # local name match first, then Jev picks among your folders
+      seasons: existing         # use "Season N" folders that exist, never create one
+      confidence_threshold: 0.8 # Jev must be at least this sure, else the item stays in /data/shows
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+
+fallback:
+  action: move
+  destination: /data/unsorted
