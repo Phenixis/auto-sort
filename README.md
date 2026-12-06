@@ -85,7 +85,26 @@ categories:
 | `description` | Tells Jev what the category means. Better descriptions mean better results. |
 | `action` | `move`, `copy`, `hardlink`, `symlink`, `delete`, or `leave` (do nothing). |
 | `destination` | Target folder. Required unless the action is `delete` or `leave`. Created if missing. |
+| `then` | Optional second step that picks a subfolder (show folder, season folder). See below. |
 | `command` | Optional shell command run after the action (see below). |
+
+### Second step: show and season folders
+
+By default every item lands directly in its category's `destination`. Add `then:` to also pick a **subfolder** of it:
+
+```yaml
+show:
+  action: move
+  destination: /data/shows
+  then:
+    method: auto          # local name match -> Jev -> LLM
+    seasons: create       # file into "Season N", creating it if needed
+    create_missing: true  # let the LLM create a folder for a brand new show
+```
+
+`The.Bear.S03E07.1080p.mkv` then goes to `/data/shows/The Bear (2022)/Season 03/`. A show with no folder yet gets one created by the LLM step, if you enable it.
+
+Full reference: [docs/configuration.md](docs/configuration.md). Ready-made configs: [`examples/`](examples).
 
 ### Custom commands
 
@@ -120,6 +139,7 @@ Name collisions never overwrite: `movie.mkv` becomes `movie (1).mkv`.
 | Variable | Meaning |
 |---|---|
 | `TYPESAFE_API_KEY` | **Required.** |
+| `LLM_API_KEY`, `LLM_ENDPOINT` | Only for the optional LLM step of `then`: key and base URL of an OpenAI-compatible API (see [docs](docs/configuration.md#the-llm-step)). |
 | `AUTOSORT_CONFIG` | Config path (default `/config/config.yml`). |
 | `LOG_LEVEL` | `INFO` (default) or `DEBUG`. |
 
@@ -139,6 +159,7 @@ To build locally instead: `docker build -t auto-sort .`
 pip install pyyaml
 export TYPESAFE_API_KEY=...
 python autosort.py -c config.yml            # add --once or --dry-run as needed
+python -m unittest discover -s tests        # run the tests
 ```
 
 ## Notes

@@ -1,0 +1,31 @@
+# Fully automatic: existing show -> its folder, existing season -> its folder,
+# brand new show -> the LLM names and creates the folder, new season -> folder created.
+#
+# Needs LLM_API_KEY (and LLM_ENDPOINT, if not OpenAI) in the environment (.env file), next to TYPESAFE_API_KEY.
+# For Claude: LLM_ENDPOINT=https://api.anthropic.com/v1 and model: claude-sonnet-5-5
+#
+#   The.Bear.S03E07.mkv        ->  /data/shows/The Bear (2022)/Season 03/          (local match)
+#   Severance.S01E01.mkv       ->  /data/shows/Severance (2022)/Season 01/          (the LLM creates the folder)
+watch_dir: /watch
+
+categories:
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+    then:
+      method: auto              # local -> Jev -> LLM
+      seasons: create           # use the matching Season folder, or create it in the show's naming style
+      season_format: "Season {n:02d}"   # only used when a show has no season folder yet
+      create_missing: true      # the LLM may create a folder for a show that has none
+      llm:
+        model: claude-sonnet-5-5   # whatever model your LLM_ENDPOINT serves
+        confidence_threshold: 0.8   # below this, nothing is created and the item stays in /data/shows
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+
+fallback:
+  action: move
+  destination: /data/unsorted

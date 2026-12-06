@@ -1,0 +1,28 @@
+# The llm step talks to any OpenAI-compatible API (OpenAI, OpenRouter, Ollama, LM Studio, a proxy...).
+# Choose the server with LLM_ENDPOINT and authenticate with LLM_API_KEY, both in the environment:
+#
+#   LLM_ENDPOINT=http://ollama:11434/v1     # base URL; /chat/completions is added
+#   LLM_API_KEY=ollama                      # any non-empty value if the server doesn't check it
+#
+# `model` must be a name that server knows.
+watch_dir: /watch
+
+categories:
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+    then:
+      method: auto
+      seasons: create
+      create_missing: true
+      llm:
+        model: llama3.1:8b
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+
+fallback:
+  action: move
+  destination: /data/unsorted

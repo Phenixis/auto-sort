@@ -4,6 +4,9 @@ services:
     restart: unless-stopped
     environment:
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY}   # read from the .env file next to this one
+      # Only for `then: {create_missing: true}` (see docs/configuration.md):
+      # LLM_API_KEY: ${LLM_API_KEY}
+      # LLM_ENDPOINT: ${LLM_ENDPOINT}   # OpenAI-compatible base URL; default https://api.openai.com/v1
     # set `user:` below if files must be owned by a specific user
     # user: "1000:1000"
     volumes:

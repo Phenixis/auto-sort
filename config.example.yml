@@ -11,6 +11,7 @@ instructions: "What kind of item is this, judging from its name and contents lis
 #
 # action:  move | copy | hardlink | symlink | delete | leave
 # destination: required unless action is delete/leave
+# then:    optional second step that picks a subfolder of `destination` (docs/configuration.md#then-the-second-step)
 # command: optional shell command (sh; bash and curl are installed) run after the action.
 #          Env vars: AUTOSORT_CATEGORY, AUTOSORT_NAME, AUTOSORT_SOURCE (original path),
 #          AUTOSORT_DEST (new path, empty for leave/delete), AUTOSORT_CONFIDENCE.
@@ -25,6 +26,11 @@ categories:
     description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
     action: move
     destination: /data/shows
+    # Second step: file into the show's existing folder (and its Season folder). See docs/configuration.md
+    then:
+      method: auto         # local name match, then Jev picks among your folders
+      seasons: existing    # use Season folders that exist; 'create' makes missing ones
+      # create_missing: true   # let an LLM create folders for new shows (needs LLM_API_KEY + llm.model)
   document:
     description: A document, ebook, PDF, spreadsheet, text, slides, scan or other non-video file
     action: move
