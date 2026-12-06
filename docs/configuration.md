@@ -10,6 +10,7 @@ All settings live in one YAML file (`config.yml`, or the path in `AUTOSORT_CONFI
   - [Seasons](#seasons)
   - [The LLM step](#the-llm-step)
   - [Nesting levels](#nesting-levels)
+- [Logging](#logging)
 - [Environment variables](#environment-variables)
 - [Privacy and cost](#privacy-and-cost)
 - [Safety](#safety)
@@ -47,6 +48,7 @@ The steps stop at the first one that finds a folder, so most items never reach t
 | `instructions` | generic | The question Jev answers in step 1. |
 | `categories` | required | See below. |
 | `max_then_depth` | `10` | Most `then` levels one category may nest (1 to 15). Checked when the config loads. |
+| `logging` | console only, `INFO` | Log file, JSON output, decision journal. See [Logging](#logging). |
 | `fallback` | `action: leave` | Same fields as a category (except `then`). Used for low-confidence items. |
 
 ## Categories
@@ -184,6 +186,59 @@ document:
 
 See [`examples/07-nested-levels.yml`](../examples/07-nested-levels.yml).
 
+## Logging
+
+Logs always go to the console (so `docker compose logs -f` works). Two optional files can be added, both rotated so they never grow without bound.
+
+```yaml
+logging:
+  level: INFO                  # DEBUG | INFO | WARNING | ERROR
+  format: text                 # text | json
+  file: /logs/autosort.log     # optional: also write the log here
+  journal: /logs/journal.jsonl # optional: one JSON line per sorted item
+  max_size_mb: 5               # rotate each file at this size
+  backups: 3                   # rotated files kept (autosort.log.1 ... .3); 0 keeps none
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `level` | `INFO` | Verbosity. The `LOG_LEVEL` environment variable, when set, overrides it. `DEBUG` also shows items skipped by a scan (still being written, or left in place and unchanged since the last scan). |
+| `format` | `text` | `text`: `2026-12-06 16:14:20,749 INFO ...`. `json`: one object per line with `time`, `level`, `msg` (and `exc` for errors), for Loki, Vector, `jq`... Applies to the console and the log file. |
+| `file` | none | Path of a rotating log file (same content as the console). Parent folders are created. |
+| `journal` | none | Path of the [decision journal](#the-decision-journal). Always JSON lines, whatever `format` says. |
+| `max_size_mb` | `5` | Size at which `file` and `journal` rotate. |
+| `backups` | `3` | How many rotated copies to keep of each. |
+
+If a file can't be created (read-only mount, bad path), the program refuses to start rather than silently logging nothing. In Docker, mount a writable folder for it (`- ./logs:/logs` in the compose file); `/config` is usually read-only.
+
+### The decision journal
+
+The log tells the story of a run. The journal answers *"where did this file go, and why?"*: one line per item, written when it has been handled (or failed).
+
+```json
+{"time": "2026-12-06T16:14:20+0000", "item": "The.Bear.S03E07.mkv", "source": "/watch/The.Bear.S03E07.mkv", "dry_run": false, "category": "show", "confidence": 0.97, "action": "move", "dest": "/data/shows/The Bear (2022)/Season 03/The.Bear.S03E07.mkv", "subfolder": "The Bear (2022)/Season 03"}
+```
+
+| Field | Meaning |
+|---|---|
+| `time`, `item`, `source` | When, the item's name and its original path. |
+| `dry_run` | `true` when run with `--dry-run`: the destination is what *would* have happened. |
+| `category` | The category used. `fallback` when confidence was below the threshold. |
+| `guessed` | Only with `fallback`: the category Jev would have picked. |
+| `confidence` | Jev's confidence for step 1. |
+| `action`, `dest` | What was done and the final path. No `dest` for `leave`/`delete`. |
+| `subfolder` | The part of `dest` chosen by `then` (relative to the category's `destination`). Absent if the item went straight in. |
+| `error` | Present instead of a result when the item failed (for example the Jev API was down); it is retried on the next scan. |
+
+Fields that don't apply are left out. Examples:
+
+```sh
+# everything that went to the fallback
+jq -c 'select(.category=="fallback") | {item, guessed, confidence}' /logs/journal.jsonl
+# failures
+jq -c 'select(.error)' /logs/journal.jsonl
+```
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -192,7 +247,7 @@ See [`examples/07-nested-levels.yml`](../examples/07-nested-levels.yml).
 | `LLM_API_KEY` | Key for the LLM step. |
 | `LLM_ENDPOINT` | Base URL of an OpenAI-compatible API (default `https://api.openai.com/v1`). |
 | `AUTOSORT_CONFIG` | Config path (default `/config/config.yml`). |
-| `LOG_LEVEL` | `INFO` (default) or `DEBUG`. |
+| `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Overrides `logging.level`. |
 
 Put keys in the `.env` file next to `docker-compose.yml` and pass them in the compose `environment:` section. Never put them in `config.yml`.
 

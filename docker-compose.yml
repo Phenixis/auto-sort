@@ -16,3 +16,4 @@ services:
       - /path/to/media/shows:/data/shows
       - /path/to/documents:/data/documents
       - /path/to/unsorted:/data/unsorted
+      # - ./logs:/logs        # for `logging.file` / `logging.journal`
