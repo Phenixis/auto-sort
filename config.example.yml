@@ -1,0 +1,40 @@
+# Paths here are paths *inside the container*; map them with volumes in docker-compose.yml.
+watch_dir: /watch
+interval: 30            # seconds between scans
+settle_seconds: 10      # ignore items modified more recently than this (still downloading/copying)
+confidence_threshold: 0.6   # below this, the item goes to `fallback` instead of its guessed category
+model: jev-latest
+instructions: "What kind of item is this, judging from its name and contents listing?"
+
+# What to do with every category. Keys are sent to Jev as the possible answers,
+# `description` helps it choose. Add, remove or rename categories freely.
+#
+# action:  move | copy | hardlink | symlink | delete | leave
+# destination: required unless action is delete/leave
+# command: optional shell command (sh; bash and curl are installed) run after the action.
+#          Env vars: AUTOSORT_CATEGORY, AUTOSORT_NAME, AUTOSORT_SOURCE (original path),
+#          AUTOSORT_DEST (new path, empty for leave/delete), AUTOSORT_CONFIDENCE.
+#          Works with every action, so `action: leave` + `command` is a fully custom handler.
+#          Example: command: 'curl -s -d "$AUTOSORT_NAME is a $AUTOSORT_CATEGORY" https://ntfy.sh/my-topic'
+categories:
+  movie:
+    description: A feature film (a single movie, usually with a release year, no season/episode numbers)
+    action: move
+    destination: /data/movies
+  show:
+    description: A TV series episode or season (look for S01E02, 1x02, "Season", episode numbers)
+    action: move
+    destination: /data/shows
+  document:
+    description: A document, ebook, PDF, spreadsheet, text, slides, scan or other non-video file
+    action: move
+    destination: /data/documents
+  # junk:
+  #   description: Samples, trailers, NFO files, installers, or other clutter
+  #   action: delete
+
+# Used when confidence is below the threshold. `leave` keeps the item where it is
+# (it is only re-checked if it changes); use `move` with a destination to collect them.
+fallback:
+  action: move
+  destination: /data/unsorted
